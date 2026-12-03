@@ -3,6 +3,7 @@
   "main": "src/index.js",
   "compatibility_date": "2026-12-01",
   "workers_dev": true,
+  "routes": [{ "pattern": "ims-mcp.foondy.uk", "custom_domain": true }],
 
   // Optional cache shared by all requests (see README). Create a KV namespace named CACHE,
   // paste its id below, then delete the "//" at the start of the line.
