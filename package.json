@@ -1,0 +1,9 @@
+{
+  "name": "ims-mcp-worker",
+  "private": true,
+  "type": "module",
+  "description": "MCP server on Cloudflare Workers for Israel Meteorological Service (IMS) forecasts",
+  "scripts": {
+    "test": "node --test"
+  }
+}
