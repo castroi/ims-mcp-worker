@@ -30,6 +30,10 @@ that tool set followed GuyKh/ims-mcp.
   hour (about 100 KB). The Worker searches and trims itself; caches store the trimmed data.
 - Results must stay small (about 1-4 KB). Translate codes (weather_codes, wind_directions) inside
   the Worker rather than exposing lookup tables.
+- Anyone may call it (no keys set), so: only IDs present in the cached location list reach IMS
+  (`requireKnownLocation`); max 10 messages per batch; malformed or empty IMS replies throw and are
+  never cached; concurrent misses share one fetch; memory cache capped at 500 entries; only
+  1-day data is written to KV (free plan: 1,000 writes a day).
 - Every result carries the IMS attribution line (IMS terms of use). Keep it.
 - CORS allows any origin (`*`), unlike transit-mcp-worker. Public data; tighten if keys are enabled
   for a browser app.

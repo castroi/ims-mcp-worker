@@ -74,6 +74,8 @@ const ROUTES = {
   }),
 };
 
+const ALERTS_ROUTE = ROUTES["/en/ims_alerts"];
+
 let calls;
 let env;
 const pending = [];
@@ -160,7 +162,11 @@ test("get_hourly_forecast reports available dates for a missing date", async () 
 test("unknown location gives a clear error", async () => {
   const r = await tool("get_daily_forecast", { location_id: 999, language: "en" });
   assert.equal(r.isError, true);
-  assert.match(r.text, /no forecast for location_id 999/);
+  assert.match(r.text, /Unknown location_id 999/);
+  assert.ok(!calls.includes("/en/full_forecast_data/999"), "unknown IDs never reach IMS");
+  const now = await tool("get_current_weather", { location_id: 54321, language: "en" });
+  assert.match(now.text, /Unknown location_id 54321/);
+  assert.ok(!calls.some((c) => c.includes("now_analysis")));
 });
 
 test("get_current_weather and get_ims_alerts are compact", async () => {
@@ -187,7 +193,8 @@ test("cache: repeated calls do not refetch from IMS", async () => {
   _test.memory.clear(); // new isolate: served from KV
   calls = [];
   await tool("get_daily_forecast", { location_id: 3, language: "en" });
-  assert.equal(calls.length, 0);
+  // Only long-lived data (locations, codes) is in KV; the 1-hour forecast is fetched again.
+  assert.deepEqual(calls, ["/en/full_forecast_data/3"]);
 });
 
 test("IMS errors become tool errors", async () => {
@@ -232,4 +239,52 @@ test("search normalization", () => {
   assert.equal(_test.normalize("תל-אביב, חוף"), "תל אביב חוף");
   assert.equal(_test.normalize("Tel Aviv - Yafo"), "tel aviv yafo");
   assert.equal(_test.matchScore("Tel Aviv - Yafo", "yafo"), 60);
+});
+
+test("current weather cache stores trimmed data only", async () => {
+  await tool("get_current_weather", { location_id: 3, language: "en" });
+  const entry = _test.memory.get("v2:now:en:3").value;
+  assert.equal(entry.temp, 19);
+  assert.equal(entry.data, undefined);
+});
+
+test("concurrent misses share one IMS fetch", async () => {
+  await Promise.all([
+    tool("find_location", { query: "Haifa" }),
+    tool("find_location", { query: "Jerusalem" }),
+    tool("find_location", { query: "Beer" }),
+  ]);
+  assert.equal(calls.filter((p) => p === "/he/locations_info").length, 1);
+  assert.equal(calls.filter((p) => p === "/en/locations_info").length, 1);
+});
+
+test("malformed IMS replies are errors and are not cached", async () => {
+  ROUTES["/en/weather_codes"] = () => ({ data: {} });
+  ROUTES["/en/ims_alerts"] = () => ({ data: { alerts: "oops" } });
+  try {
+    assert.match((await tool("get_daily_forecast", { location_id: 3, language: "en" })).text, /empty weather code table/);
+    assert.equal(_test.memory.has("v2:codes:en"), false);
+    assert.match((await tool("get_ims_alerts", { language: "en" })).text, /unexpected alerts format/);
+    assert.equal(_test.memory.has("v2:alerts:en"), false);
+  } finally {
+    ROUTES["/en/weather_codes"] = () => ({ data: { 1250: { desc_en: "Clear", desc: "Clear" }, 1220: { desc_en: "Partly cloudy", desc: "Partly cloudy" } } });
+    ROUTES["/en/ims_alerts"] = ALERTS_ROUTE;
+  }
+});
+
+test("no alerts list means no warnings", async () => {
+  ROUTES["/en/ims_alerts"] = () => ({ data: { warnings_metadata: {} } });
+  try {
+    const r = await tool("get_ims_alerts", { language: "en" });
+    assert.deepEqual(r.data, { timezone: "Asia/Jerusalem", count: 0, alerts: [] });
+  } finally {
+    ROUTES["/en/ims_alerts"] = ALERTS_ROUTE;
+  }
+});
+
+test("batch size is capped", async () => {
+  const many = Array.from({ length: 11 }, (_, i) => ({ jsonrpc: "2.0", id: i, method: "ping" }));
+  assert.equal((await post(many)).status, 400);
+  const ok = Array.from({ length: 10 }, (_, i) => ({ jsonrpc: "2.0", id: i, method: "ping" }));
+  assert.equal((await post(ok)).status, 200);
 });

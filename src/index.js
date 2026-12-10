@@ -14,6 +14,7 @@ const IMS_BASE = "https://ims.gov.il";
 const IMS_TIMEOUT_MS = 15000;
 const TZ = "Asia/Jerusalem";
 const MAX_BODY_CHARS = 100_000;
+const MAX_BATCH = 10;
 const TTL_FORECAST = 3600; // forecasts and alerts: 1 hour
 const TTL_STATIC = 86400; // location list, weather codes, wind directions: 1 day
 const ATTRIBUTION =
@@ -39,37 +40,53 @@ class RpcError extends Error {
 // ------------------------------------------------------------ caching ----
 
 // Per-isolate memory cache in front of the optional KV cache. Values stored are
-// already-compacted JSON strings, so a cache hit costs little CPU.
-const memory = new Map();
+// already-compacted data, so a cache hit costs little CPU. Concurrent misses for
+// the same key share one upstream fetch.
+const memory = new Map(); // key -> { value | promise, expires }
+const MEMORY_MAX = 500;
+
+function remember(key, entry) {
+  memory.delete(key);
+  memory.set(key, entry);
+  while (memory.size > MEMORY_MAX) memory.delete(memory.keys().next().value);
+}
 
 async function cached(key, ttl, env, ctx, load) {
   const now = Date.now();
   const mem = memory.get(key);
-  if (mem && mem.expires > now) return mem.value;
+  if (mem && mem.expires > now) return mem.promise ?? mem.value;
+  if (mem) memory.delete(key);
 
-  if (env.CACHE) {
-    try {
-      const hit = await env.CACHE.get(key);
-      if (hit !== null) {
-        const value = JSON.parse(hit);
-        memory.set(key, { value, expires: now + ttl * 1000 });
-        return value;
+  const promise = (async () => {
+    if (env.CACHE) {
+      try {
+        const hit = await env.CACHE.get(key);
+        if (hit !== null) return JSON.parse(hit);
+      } catch {
+        // Cache read failed: load from IMS.
       }
-    } catch {
-      // Cache read failed: load from IMS.
     }
-  }
+    const value = await load();
+    // KV allows 1,000 free writes a day: only write long-lived data there.
+    if (env.CACHE && ttl >= TTL_STATIC) {
+      ctx.waitUntil(
+        env.CACHE.put(key, JSON.stringify(value), { expirationTtl: ttl }).catch(() => {
+          // Write failed (for example the free daily write limit): data is still returned.
+        })
+      );
+    }
+    return value;
+  })();
 
-  const value = await load();
-  memory.set(key, { value, expires: now + ttl * 1000 });
-  if (env.CACHE) {
-    ctx.waitUntil(
-      env.CACHE.put(key, JSON.stringify(value), { expirationTtl: ttl }).catch(() => {
-        // Write failed (for example the free daily write limit): data is still returned.
-      })
-    );
+  remember(key, { promise, expires: now + ttl * 1000 });
+  try {
+    const value = await promise;
+    remember(key, { value, expires: now + ttl * 1000 });
+    return value;
+  } catch (e) {
+    memory.delete(key); // never cache failures
+    throw e;
   }
-  return value;
 }
 
 async function fetchIms(path) {
@@ -118,6 +135,7 @@ function getWeatherCodes(lang, env, ctx) {
       const desc = lang === "en" ? entry?.desc_en || entry?.desc : entry?.desc || entry?.desc_en;
       if (desc) out[code] = desc;
     }
+    if (Object.keys(out).length === 0) throw new Error("IMS returned an empty weather code table.");
     return out;
   });
 }
@@ -166,6 +184,9 @@ function getForecast(lid, lang, env, ctx) {
             uv: num(h?.u_v_index),
           })),
       };
+    }
+    if (Object.keys(days).length === 0) {
+      throw new ToolInputError(`IMS has no forecast for location_id ${lid}. Check it with find_location.`);
     }
     return { days };
   });
@@ -331,26 +352,19 @@ async function findLocation(args, env, ctx) {
   };
 }
 
-async function locationName(lid, lang, env, ctx) {
-  try {
-    const locs = await getLocations(lang, env, ctx);
-    return locs[lid]?.name;
-  } catch {
-    return undefined;
+// Rejects IDs that are not in IMS's location list, so random IDs never reach IMS.
+async function requireKnownLocation(lid, lang, env, ctx) {
+  const locs = await getLocations(lang, env, ctx);
+  if (!locs[lid]) {
+    throw new ToolInputError(`Unknown location_id ${lid}. Use find_location to get a valid one.`);
   }
+  return locs[lid].name;
 }
 
 async function loadForecast(lid, lang, env, ctx) {
-  const [forecast, codes, name] = await Promise.all([
-    getForecast(lid, lang, env, ctx),
-    getWeatherCodes(lang, env, ctx),
-    locationName(lid, lang, env, ctx),
-  ]);
-  const dates = Object.keys(forecast.days).sort();
-  if (dates.length === 0) {
-    throw new ToolInputError(`IMS has no forecast for location_id ${lid}. Check it with find_location.`);
-  }
-  return { forecast, codes, name, dates };
+  const name = await requireKnownLocation(lid, lang, env, ctx);
+  const [forecast, codes] = await Promise.all([getForecast(lid, lang, env, ctx), getWeatherCodes(lang, env, ctx)]);
+  return { forecast, codes, name, dates: Object.keys(forecast.days).sort() };
 }
 
 async function dailyForecast(args, env, ctx) {
@@ -411,30 +425,38 @@ async function hourlyForecast(args, env, ctx) {
 async function currentWeather(args, env, ctx) {
   const lang = parseLanguage(args.language);
   const lid = parseLocationId(args.location_id);
-  const [json, codes, wind, name] = await Promise.all([
-    cached(`v2:now:${lang}:${lid}`, 600, env, ctx, () => fetchIms(`/${lang}/now_analysis/${lid}`)),
+  const name = await requireKnownLocation(lid, lang, env, ctx);
+  const [now, codes, wind] = await Promise.all([
+    cached(`v2:now:${lang}:${lid}`, 600, env, ctx, async () => {
+      const json = await fetchIms(`/${lang}/now_analysis/${lid}`);
+      const n = Object.values(json?.data ?? {})[0];
+      if (!n) throw new ToolInputError(`IMS has no current analysis for location_id ${lid}.`);
+      return {
+        time: n.forecast_time ?? undefined,
+        code: n.weather_code ?? null,
+        temp: num(n.temperature),
+        feelsLike: num(n.feels_like),
+        min: num(n.min_temp),
+        max: num(n.max_temp),
+        humidity: num(n.relative_humidity),
+        rainChance: num(n.rain_chance),
+        rain: num(n.rain),
+        wind: num(n.wind_speed),
+        gust: num(n.gust_speed),
+        windDirId: n.wind_direction_id ?? null,
+        uv: num(n.u_v_index),
+      };
+    }),
     getWeatherCodes(lang, env, ctx),
     getWindDirections(lang, env, ctx).catch(() => ({})),
-    locationName(lid, lang, env, ctx),
   ]);
-  const now = Object.values(json?.data ?? {})[0];
-  if (!now) throw new ToolInputError(`IMS has no current analysis for location_id ${lid}.`);
+  const { code, windDirId, ...rest } = now;
   return {
     location: { location_id: lid, name },
-    time: now.forecast_time ?? undefined,
     timezone: TZ,
-    weather: codes[now.weather_code] ?? undefined,
-    temp: num(now.temperature),
-    feelsLike: num(now.feels_like),
-    min: num(now.min_temp),
-    max: num(now.max_temp),
-    humidity: num(now.relative_humidity),
-    rainChance: num(now.rain_chance),
-    rain: num(now.rain),
-    wind: num(now.wind_speed),
-    gust: num(now.gust_speed),
-    windDir: wind[now.wind_direction_id] ?? undefined,
-    uv: num(now.u_v_index),
+    ...rest,
+    weather: codes[code] ?? undefined,
+    windDir: wind[windDirId] ?? undefined,
   };
 }
 
@@ -442,7 +464,13 @@ async function alerts(args, env, ctx) {
   const lang = parseLanguage(args.language);
   const data = await cached(`v2:alerts:${lang}`, 600, env, ctx, async () => {
     const json = await fetchIms(`/${lang}/ims_alerts`);
-    const meta = json?.data?.warnings_metadata ?? {};
+    if (typeof json?.data !== "object" || json.data === null || Array.isArray(json.data)) {
+      throw new Error("IMS returned an unexpected alerts format.");
+    }
+    if (json.data.alerts != null && !Array.isArray(json.data.alerts)) {
+      throw new Error("IMS returned an unexpected alerts format.");
+    }
+    const meta = json.data.warnings_metadata ?? {};
     return (json?.data?.alerts ?? []).map((a) => ({
       severity: meta.warning_severity?.[a.severity_id]?.severity_name,
       type: meta.ims_warning_type?.[a.warning_type_id]?.name,
@@ -615,6 +643,9 @@ export default {
 
     if (Array.isArray(parsed)) {
       if (parsed.length === 0) return jsonResponse(rpcError(null, -32600, "Empty batch."), 400);
+      if (parsed.length > MAX_BATCH) {
+        return jsonResponse(rpcError(null, -32600, `Batch too large (max ${MAX_BATCH}).`), 400);
+      }
       const replies = (await Promise.all(parsed.map((m) => handleMessage(m, env, ctx)))).filter((r) => r !== null);
       return replies.length ? jsonResponse(replies) : new Response(null, { status: 202, headers: CORS_HEADERS });
     }
